@@ -17,14 +17,21 @@
 
 package org.apache.seatunnel.connectors.seatunnel.cdc.postgres.config;
 
+import org.apache.seatunnel.shade.org.apache.commons.lang3.StringUtils;
+
 import org.apache.seatunnel.api.configuration.ReadonlyConfig;
 import org.apache.seatunnel.connectors.cdc.base.config.JdbcSourceConfigFactory;
 import org.apache.seatunnel.connectors.cdc.debezium.EmbeddedDatabaseHistory;
 
 import io.debezium.connector.postgresql.PostgresConnector;
 
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Properties;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -36,6 +43,14 @@ public class PostgresSourceConfigFactory extends JdbcSourceConfigFactory {
 
     private static final String DRIVER_CLASS_NAME = "org.postgresql.Driver";
 
+    private static final Set<String> SSL_MODES =
+            Collections.unmodifiableSet(
+                    new HashSet<>(Arrays.asList("disable", "require", "verify-ca", "verify-full")));
+
+    private static final Set<String> PUBLICATION_AUTOCREATE_MODES =
+            Collections.unmodifiableSet(
+                    new HashSet<>(Arrays.asList("disabled", "filtered", "all_tables")));
+
     private String decodingPluginName =
             PostgresIncrementalSourceOptions.DECODING_PLUGIN_NAME.defaultValue();
 
@@ -43,12 +58,31 @@ public class PostgresSourceConfigFactory extends JdbcSourceConfigFactory {
 
     private List<String> schemaList;
 
+    private String sslmode;
+
+    private String publicationName;
+
+    private String publicationAutocreateMode;
+
     @Override
     public JdbcSourceConfigFactory fromReadonlyConfig(ReadonlyConfig config) {
         super.fromReadonlyConfig(config);
         this.decodingPluginName = config.get(PostgresIncrementalSourceOptions.DECODING_PLUGIN_NAME);
         this.slotName = config.get(PostgresIncrementalSourceOptions.SLOT_NAME);
         this.schemaList = config.get(PostgresIncrementalSourceOptions.SCHEMA_NAME);
+        this.sslmode =
+                config.getOptional(PostgresIncrementalSourceOptions.SSL_MODE)
+                        .map(PostgresSourceConfigFactory::validateSslMode)
+                        .orElse(null);
+        this.publicationName =
+                config.getOptional(PostgresIncrementalSourceOptions.PUBLICATION_NAME)
+                        .map(String::trim)
+                        .filter(StringUtils::isNotEmpty)
+                        .orElse(null);
+        this.publicationAutocreateMode =
+                config.getOptional(PostgresIncrementalSourceOptions.PUBLICATION_AUTOCREATE_MODE)
+                        .map(PostgresSourceConfigFactory::validatePublicationAutocreateMode)
+                        .orElse(null);
         return this;
     }
 
@@ -109,6 +143,8 @@ public class PostgresSourceConfigFactory extends JdbcSourceConfigFactory {
             props.putAll(dbzProperties);
         }
 
+        applyAuthoritativeConnectorProperties(props);
+
         return new PostgresSourceConfig(
                 startupConfig,
                 stopConfig,
@@ -133,5 +169,55 @@ public class PostgresSourceConfigFactory extends JdbcSourceConfigFactory {
                 connectMaxRetries,
                 connectionPoolSize,
                 exactlyOnce);
+    }
+
+    /**
+     * Writes sslmode and publication options after {@code debezium{}} is merged so the SeaTunnel
+     * options stay authoritative.
+     *
+     * <p>{@code database.sslmode} is written only when the SeaTunnel {@code sslmode} option is
+     * explicitly set; otherwise it is left untouched so {@code debezium.database.sslmode} or the
+     * Debezium default {@code disable} applies. The JDBC URL {@code sslmode} is intentionally not
+     * inherited, keeping existing jobs on their previous SSL behavior. Publication properties are
+     * written only when the matching SeaTunnel option is set.
+     */
+    private void applyAuthoritativeConnectorProperties(Properties props) {
+        if (StringUtils.isNotEmpty(sslmode)) {
+            props.setProperty("database.sslmode", sslmode);
+        }
+        if (StringUtils.isNotEmpty(publicationName)) {
+            props.setProperty("publication.name", publicationName);
+        }
+        if (StringUtils.isNotEmpty(publicationAutocreateMode)) {
+            props.setProperty("publication.autocreate.mode", publicationAutocreateMode);
+        }
+    }
+
+    private static String validateSslMode(String sslMode) {
+        String normalized = sslMode == null ? null : sslMode.trim().toLowerCase(Locale.ROOT);
+        if (StringUtils.isEmpty(normalized)) {
+            return null;
+        }
+        if (!SSL_MODES.contains(normalized)) {
+            throw new IllegalArgumentException(
+                    "Invalid sslmode '"
+                            + sslMode
+                            + "'. Valid values: disable, require, verify-ca, verify-full.");
+        }
+        return normalized;
+    }
+
+    private static String validatePublicationAutocreateMode(String mode) {
+        String normalized = mode == null ? null : mode.trim().toLowerCase(Locale.ROOT);
+        if (StringUtils.isEmpty(normalized)) {
+            return null;
+        }
+        if (!PUBLICATION_AUTOCREATE_MODES.contains(normalized)) {
+            throw new IllegalArgumentException(
+                    "Invalid publication.autocreate.mode '"
+                            + mode
+                            + "'. Valid values: disabled, filtered, all_tables.");
+        }
+        return normalized;
     }
 }
