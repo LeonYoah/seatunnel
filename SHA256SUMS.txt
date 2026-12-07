@@ -1,0 +1,1 @@
+7e7e2d53b255e5e2a8ca266f006df562af42cd5cdcdb0aba6535b48b48bb6847  connector-cdc-postgres-2.3.13.jar
