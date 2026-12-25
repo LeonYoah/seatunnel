@@ -54,6 +54,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -329,5 +330,101 @@ public class SeaTunnelFTPFileSystemTest {
 
         // Verify it's still a directory
         assertTrue(ftpFileSystem.getFileStatus(testDir).isDirectory());
+    }
+
+    @Test
+    public void testListStatusIgnoresDotParentAndNullEntries() throws IOException {
+        FTPClient client = mock(FTPClient.class);
+        String txDir = HOME_DIR + "/txDir";
+        when(client.printWorkingDirectory()).thenReturn(HOME_DIR);
+        when(client.listFiles(HOME_DIR))
+                .thenReturn(new FTPFile[] {null, createFtpEntry("txDir", FTPFile.DIRECTORY_TYPE)});
+        when(client.listFiles(txDir))
+                .thenReturn(
+                        new FTPFile[] {
+                            null,
+                            createFtpEntry(".", FTPFile.DIRECTORY_TYPE),
+                            createFtpEntry("..", FTPFile.DIRECTORY_TYPE),
+                            createFtpEntry("data.csv", FTPFile.FILE_TYPE)
+                        });
+
+        FileStatus[] statuses = ftpFileSystem.listStatus(client, new Path(txDir));
+
+        assertEquals(1, statuses.length);
+        assertEquals("data.csv", statuses[0].getPath().getName());
+    }
+
+    @Test
+    public void testDeleteRecursiveSkipsDotAndParentEntries() throws IOException {
+        FTPClient client = mock(FTPClient.class);
+        String txDir = HOME_DIR + "/txDir";
+        String subDir = txDir + "/NON_PARTITION";
+        when(client.printWorkingDirectory()).thenReturn(HOME_DIR);
+        when(client.listFiles(HOME_DIR))
+                .thenReturn(
+                        new FTPFile[] {
+                            createFtpEntry(".", FTPFile.DIRECTORY_TYPE),
+                            createFtpEntry("..", FTPFile.DIRECTORY_TYPE),
+                            createFtpEntry("sibling.csv", FTPFile.FILE_TYPE),
+                            createFtpEntry("txDir", FTPFile.DIRECTORY_TYPE)
+                        });
+        when(client.listFiles(txDir))
+                .thenReturn(
+                        new FTPFile[] {
+                            null,
+                            createFtpEntry(".", FTPFile.DIRECTORY_TYPE),
+                            createFtpEntry("..", FTPFile.DIRECTORY_TYPE),
+                            createFtpEntry("NON_PARTITION", FTPFile.DIRECTORY_TYPE)
+                        });
+        when(client.listFiles(subDir))
+                .thenReturn(
+                        new FTPFile[] {
+                            createFtpEntry(".", FTPFile.DIRECTORY_TYPE),
+                            createFtpEntry("..", FTPFile.DIRECTORY_TYPE)
+                        });
+        when(client.removeDirectory(subDir)).thenReturn(true);
+        when(client.removeDirectory(txDir)).thenReturn(true);
+
+        assertTrue(ftpFileSystem.delete(client, new Path(txDir), true));
+
+        verify(client).removeDirectory(subDir);
+        verify(client).removeDirectory(txDir);
+        verify(client, never()).removeDirectory(HOME_DIR);
+        verify(client, never()).deleteFile(HOME_DIR + "/sibling.csv");
+    }
+
+    @Test
+    public void testDeleteRecursiveSkipsEntriesOutsideTargetDirectory() throws IOException {
+        FTPClient client = mock(FTPClient.class);
+        String txDir = HOME_DIR + "/txDir";
+        String outsideFile = HOME_DIR + "/outside.csv";
+        when(client.printWorkingDirectory()).thenReturn(HOME_DIR);
+        when(client.listFiles(HOME_DIR))
+                .thenReturn(
+                        new FTPFile[] {
+                            createFtpEntry("txDir", FTPFile.DIRECTORY_TYPE),
+                            createFtpEntry("outside.csv", FTPFile.FILE_TYPE)
+                        });
+        when(client.listFiles(txDir))
+                .thenReturn(
+                        new FTPFile[] {
+                            createFtpEntry(txDir, FTPFile.DIRECTORY_TYPE),
+                            createFtpEntry(outsideFile, FTPFile.FILE_TYPE)
+                        });
+        when(client.removeDirectory(txDir)).thenReturn(true);
+
+        assertTrue(ftpFileSystem.delete(client, new Path(txDir), true));
+
+        verify(client).removeDirectory(txDir);
+        verify(client, never()).deleteFile(outsideFile);
+    }
+
+    private static FTPFile createFtpEntry(String name, int type) {
+        FTPFile entry = new FTPFile();
+        entry.setName(name);
+        entry.setType(type);
+        entry.setSize(type == FTPFile.FILE_TYPE ? 10L : 0L);
+        entry.setTimestamp(Calendar.getInstance());
+        return entry;
     }
 }
