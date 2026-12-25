@@ -1402,6 +1402,7 @@ public class JobMaster {
                 () -> {
                     boolean savepointCompleted = false;
                     SavepointCompletionResult savepointCompletionResult = null;
+                    Throwable savepointFailure = null;
                     try {
                         physicalPlan.savepointJob();
                         PassiveCompletableFuture<CheckpointCoordinatorState>[]
@@ -1413,9 +1414,15 @@ public class JobMaster {
                         Optional<Exception> failureException =
                                 getSavepointFailureException(savepointCompletionResult);
                         if (failureException.isPresent()) {
+                            savepointFailure = failureException.get();
                             throw new SeaTunnelEngineException(failureException.get());
                         }
                         return savepointCompleted;
+                    } catch (Throwable t) {
+                        if (savepointFailure == null) {
+                            savepointFailure = t;
+                        }
+                        throw t;
                     } finally {
                         if (!savepointCompleted) {
                             if (isSavepointStartPreconditionFailure(savepointCompletionResult)) {
@@ -1430,7 +1437,10 @@ public class JobMaster {
                                 // pipelines may already have completed the savepoint and stopped,
                                 // so the job must leave DOING_SAVEPOINT through a deterministic
                                 // stop path instead of being reported as RUNNING.
-                                physicalPlan.savepointFailed();
+                                physicalPlan.savepointFailed(
+                                        savepointFailure != null
+                                                ? ExceptionUtils.getMessage(savepointFailure)
+                                                : null);
                             }
                         }
                     }
