@@ -408,6 +408,13 @@ public class SavePointBusySourceTest extends AbstractSeaTunnelServerTest<SavePoi
                                                 .getWorkerProfile()
                                                 .getAssignedSlots()
                                                 .length));
+
+        Assertions.assertFalse(
+                server.getCheckpointService()
+                        .getCheckpointStorage()
+                        .getAllCheckpoints(jobId + "")
+                        .isEmpty(),
+                "Failed savepoint must not delete stored checkpoints for job " + jobId);
     }
 
     private void setCheckpointCoordinatorsReady(JobMaster jobMaster, boolean ready) {
@@ -449,9 +456,7 @@ public class SavePointBusySourceTest extends AbstractSeaTunnelServerTest<SavePoi
     }
 
     private void assertFailedSavepointTerminalStatus(long jobId) {
-        JobStatus status = server.getCoordinatorService().getJobStatus(jobId);
-        Assertions.assertTrue(
-                status == JobStatus.FAILED || status == JobStatus.CANCELED,
-                "unexpected status " + status);
+        Assertions.assertEquals(
+                JobStatus.FAILED, server.getCoordinatorService().getJobStatus(jobId));
     }
 }

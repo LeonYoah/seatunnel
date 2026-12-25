@@ -18,7 +18,12 @@
 package org.apache.seatunnel.engine.server.dag.physical;
 
 import org.apache.seatunnel.engine.common.config.JobConfig;
+import org.apache.seatunnel.engine.common.job.JobResult;
+import org.apache.seatunnel.engine.common.job.JobStatus;
+import org.apache.seatunnel.engine.common.utils.PassiveCompletableFuture;
+import org.apache.seatunnel.engine.common.utils.concurrent.CompletableFuture;
 import org.apache.seatunnel.engine.core.job.JobImmutableInformation;
+import org.apache.seatunnel.engine.core.job.PipelineExecutionState;
 import org.apache.seatunnel.engine.core.job.PipelineStatus;
 import org.apache.seatunnel.engine.server.AbstractSeaTunnelServerTest;
 import org.apache.seatunnel.engine.server.checkpoint.CheckpointManager;
@@ -36,7 +41,9 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -199,6 +206,132 @@ class SubPlanTest extends AbstractSeaTunnelServerTest<SubPlanTest> {
             executorService.shutdownNow();
         }
         Assertions.assertFalse(SubPlan.isRecoverableRunningState(mockPhysicalVertex(null)));
+    }
+
+    @Test
+    void shouldResolveJobToFailedWhenSavepointFailsAndPipelinesCancel() throws Exception {
+        ExecutorService executorService = Executors.newSingleThreadExecutor();
+        try {
+            long jobId = 1001L;
+            CompletableFuture<PipelineExecutionState> pipeline1Future = new CompletableFuture<>();
+            CompletableFuture<PipelineExecutionState> pipeline2Future = new CompletableFuture<>();
+            SubPlan pipeline1 = mockSubPlan("pipeline-1", pipeline1Future);
+            SubPlan pipeline2 = mockSubPlan("pipeline-2", pipeline2Future);
+            doAnswer(
+                            invocation -> {
+                                pipeline1Future.complete(
+                                        new PipelineExecutionState(
+                                                1, PipelineStatus.FINISHED, null));
+                                return null;
+                            })
+                    .when(pipeline1)
+                    .stopPipelineWithCheckpointFallback();
+            doAnswer(
+                            invocation -> {
+                                pipeline2Future.complete(
+                                        new PipelineExecutionState(
+                                                2, PipelineStatus.CANCELED, null));
+                                return null;
+                            })
+                    .when(pipeline2)
+                    .stopPipelineWithCheckpointFallback();
+
+            PhysicalPlan physicalPlan =
+                    newPhysicalPlan(jobId, executorService, Arrays.asList(pipeline1, pipeline2));
+            PassiveCompletableFuture<JobResult> jobEndFuture = physicalPlan.initStateFuture();
+            physicalPlan.startJob();
+            physicalPlan.savepointJob();
+            Assertions.assertEquals(JobStatus.DOING_SAVEPOINT, physicalPlan.getJobStatus());
+
+            physicalPlan.savepointFailed("savepoint timed out");
+
+            JobResult jobResult = jobEndFuture.get(10, TimeUnit.SECONDS);
+            Assertions.assertEquals(JobStatus.FAILED, jobResult.getStatus());
+            Assertions.assertEquals(JobStatus.FAILED, physicalPlan.getJobStatus());
+            Assertions.assertEquals("savepoint timed out", jobResult.getError());
+        } finally {
+            executorService.shutdownNow();
+        }
+    }
+
+    @Test
+    void shouldResolveJobToCanceledWhenUserStopsDuringSavepoint() throws Exception {
+        ExecutorService executorService = Executors.newSingleThreadExecutor();
+        try {
+            long jobId = 1002L;
+            CompletableFuture<PipelineExecutionState> pipelineFuture = new CompletableFuture<>();
+            SubPlan pipeline = mockSubPlan("pipeline-1", pipelineFuture);
+
+            PhysicalPlan physicalPlan =
+                    newPhysicalPlan(jobId, executorService, Collections.singletonList(pipeline));
+            doAnswer(
+                            invocation -> {
+                                // Simulate JobMaster.savePoint() finally block racing after user
+                                // stopJob() cancels the checkpoint coordinator.
+                                physicalPlan.savepointFailed("savepoint canceled");
+                                pipelineFuture.complete(
+                                        new PipelineExecutionState(
+                                                1, PipelineStatus.CANCELED, null));
+                                return null;
+                            })
+                    .when(pipeline)
+                    .stopPipelineWithCheckpointFallback();
+
+            PassiveCompletableFuture<JobResult> jobEndFuture = physicalPlan.initStateFuture();
+            physicalPlan.startJob();
+            physicalPlan.savepointJob();
+            Assertions.assertEquals(JobStatus.DOING_SAVEPOINT, physicalPlan.getJobStatus());
+
+            physicalPlan.stopJob();
+
+            JobResult jobResult = jobEndFuture.get(10, TimeUnit.SECONDS);
+            Assertions.assertEquals(JobStatus.CANCELED, jobResult.getStatus());
+            Assertions.assertEquals(JobStatus.CANCELED, physicalPlan.getJobStatus());
+        } finally {
+            executorService.shutdownNow();
+        }
+    }
+
+    private PhysicalPlan newPhysicalPlan(
+            long jobId, ExecutorService executorService, List<SubPlan> pipelines) {
+        JobConfig jobConfig = new JobConfig();
+        jobConfig.setName("test-savepoint-job");
+
+        JobImmutableInformation jobImmutableInformation = mock(JobImmutableInformation.class);
+        when(jobImmutableInformation.getJobId()).thenReturn(jobId);
+        when(jobImmutableInformation.getJobConfig()).thenReturn(jobConfig);
+
+        IMap<Object, Object> runningJobStateIMap =
+                nodeEngine
+                        .getHazelcastInstance()
+                        .getMap("physical-plan-test-running-state-" + UUID.randomUUID());
+        IMap<Object, Long[]> runningJobStateTimestampsIMap =
+                nodeEngine
+                        .getHazelcastInstance()
+                        .getMap("physical-plan-test-state-timestamps-" + UUID.randomUUID());
+
+        JobMaster jobMaster = mock(JobMaster.class);
+        when(jobMaster.getExecutorService()).thenReturn(executorService);
+
+        PhysicalPlan physicalPlan =
+                new PhysicalPlan(
+                        pipelines,
+                        executorService,
+                        jobImmutableInformation,
+                        System.currentTimeMillis(),
+                        runningJobStateIMap,
+                        runningJobStateTimestampsIMap);
+        physicalPlan.setJobMaster(jobMaster);
+        return physicalPlan;
+    }
+
+    private SubPlan mockSubPlan(
+            String name, CompletableFuture<PipelineExecutionState> stateFuture) {
+        SubPlan subPlan = mock(SubPlan.class);
+        when(subPlan.getPipelineFullName()).thenReturn(name);
+        when(subPlan.getCurrPipelineStatus()).thenReturn(PipelineStatus.RUNNING);
+        when(subPlan.initStateFuture()).thenReturn(new PassiveCompletableFuture<>(stateFuture));
+        return subPlan;
     }
 
     private SubPlan newSubPlan(

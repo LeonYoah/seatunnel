@@ -91,6 +91,10 @@ public class PhysicalPlan {
 
     private volatile boolean isRunning = false;
 
+    private volatile boolean savepointFailed = false;
+
+    private volatile boolean stopRequestedDuringSavepoint = false;
+
     public PhysicalPlan(
             @NonNull List<SubPlan> pipelineList,
             @NonNull ExecutorService executorService,
@@ -171,7 +175,7 @@ public class PhysicalPlan {
 
                         if (finishedPipelineNum.incrementAndGet() == this.pipelineList.size()) {
                             JobStatus jobStatus;
-                            if (failedPipelineNum.get() > 0) {
+                            if (failedPipelineNum.get() > 0 || savepointFailed) {
                                 jobStatus = JobStatus.FAILED;
                                 updateJobState(jobStatus);
                             } else if (canceledPipelineNum.get() > 0) {
@@ -214,7 +218,7 @@ public class PhysicalPlan {
         }
     }
 
-    public void savepointJob() {
+    public synchronized void savepointJob() {
         JobStatus jobStatus = getJobStatus();
         if (jobStatus.isEndState()) {
             log.warn(
@@ -222,6 +226,8 @@ public class PhysicalPlan {
                             "%s is in end state %s, can not do savepoint", jobFullName, jobStatus));
             return;
         }
+        savepointFailed = false;
+        stopRequestedDuringSavepoint = false;
         updateJobState(JobStatus.DOING_SAVEPOINT);
     }
 
@@ -233,14 +239,36 @@ public class PhysicalPlan {
      * fails. Reverting only the global job state to {@link JobStatus#RUNNING} would leave those
      * completed pipelines stopped while the job appears to be running. The same fallback used by a
      * stop request during {@code DOING_SAVEPOINT} finishes completed pipelines and force-stops the
-     * rest so the job reaches one terminal state.
+     * rest so the job reaches {@link JobStatus#FAILED} without deleting checkpoint data.
      */
     public synchronized void savepointFailed() {
+        savepointFailed(null);
+    }
+
+    /**
+     * Stop every pipeline after a savepoint failure while the job is in {@link
+     * JobStatus#DOING_SAVEPOINT}, recording the failure message and ensuring the terminal job state
+     * resolves to {@link JobStatus#FAILED} unless a user stop was already requested during the
+     * savepoint.
+     *
+     * @param errorMsg optional error message describing the savepoint failure
+     */
+    public synchronized void savepointFailed(String errorMsg) {
         if (getJobStatus() == JobStatus.DOING_SAVEPOINT) {
+            if (stopRequestedDuringSavepoint) {
+                log.info(
+                        "{} savepoint aborted after stop was already requested during savepoint",
+                        jobFullName);
+                return;
+            }
+            savepointFailed = true;
+            if (errorMsg != null) {
+                errorBySubPlan.compareAndSet(null, errorMsg);
+            }
             log.warn(
                     "{} savepoint failed, stop all pipelines with checkpoint fallback",
                     jobFullName);
-            stopJob();
+            stopPipelinesWithCheckpointFallback();
         }
     }
 
@@ -257,11 +285,21 @@ public class PhysicalPlan {
             updateJobState(JobStatus.CANCELED);
             completeJobEndFuture(new JobResult(JobStatus.CANCELED, null));
         } else if (jobStatus == JobStatus.DOING_SAVEPOINT) {
-            this.pipelineList.forEach(SubPlan::stopPipelineWithCheckpointFallback);
+            synchronized (this) {
+                if (getJobStatus() != JobStatus.DOING_SAVEPOINT || savepointFailed) {
+                    return;
+                }
+                stopRequestedDuringSavepoint = true;
+            }
+            stopPipelinesWithCheckpointFallback();
         } else {
             updateJobState(JobStatus.CANCELING);
             this.pipelineList.forEach(SubPlan::forceStopPipeline);
         }
+    }
+
+    private void stopPipelinesWithCheckpointFallback() {
+        this.pipelineList.forEach(SubPlan::stopPipelineWithCheckpointFallback);
     }
 
     public List<SubPlan> getPipelineList() {

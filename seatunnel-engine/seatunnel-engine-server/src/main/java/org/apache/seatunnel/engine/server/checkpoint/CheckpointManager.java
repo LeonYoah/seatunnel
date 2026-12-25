@@ -347,7 +347,7 @@ public class CheckpointManager {
     public void clearCheckpointIfNeed(JobStatus jobStatus) {
         if (checkpointConfig.isCheckpointEnable()
                 && (jobStatus == JobStatus.FINISHED || jobStatus == JobStatus.CANCELED)
-                && !isSavePointEnd()) {
+                && !hasAnySavePointEnd()) {
             if (jobStatus == JobStatus.CANCELED && checkpointConfig.isRetainAfterJobCancelled()) {
                 log.info(
                         "Job {} has retain-after-job-cancelled enabled, retaining checkpoint data",
@@ -426,6 +426,10 @@ public class CheckpointManager {
                 .map(CheckpointCoordinator::isEndOfSavePoint)
                 .reduce((v1, v2) -> v1 && v2)
                 .orElse(false);
+    }
+
+    boolean hasAnySavePointEnd() {
+        return coordinatorMap.values().stream().anyMatch(CheckpointCoordinator::isEndOfSavePoint);
     }
 
     public boolean isPipelineSavePointEnd(PipelineLocation pipelineLocation) {

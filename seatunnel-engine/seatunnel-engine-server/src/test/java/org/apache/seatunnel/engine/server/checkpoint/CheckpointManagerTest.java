@@ -358,4 +358,55 @@ public class CheckpointManagerTest extends AbstractSeaTunnelServerTest {
                 checkpointStorage.getAllCheckpoints(jobId + "").isEmpty(),
                 "Checkpoint should be cleaned up after cancel when retain is disabled (default)");
     }
+
+    @Test
+    public void testRetainCheckpointWhenAnyPipelineEndedWithSavepoint() throws Exception {
+        long jobId = (long) (Math.random() * 1000000L);
+        CheckpointStorage checkpointStorage = createCheckpointStorage();
+        storeCompletedCheckpoint(checkpointStorage, jobId, 1L, CheckpointType.SAVEPOINT_TYPE);
+
+        Map<Integer, CheckpointPlan> planMap = new HashMap<>();
+        planMap.put(1, CheckpointPlan.builder().pipelineId(1).build());
+        planMap.put(2, CheckpointPlan.builder().pipelineId(2).build());
+        CheckpointConfig config = new CheckpointConfig();
+        CheckpointManager checkpointManager =
+                new CheckpointManager(
+                        jobId,
+                        false,
+                        RestoreMode.NONE,
+                        null,
+                        false,
+                        nodeEngine,
+                        null,
+                        planMap,
+                        config,
+                        checkpointStorage,
+                        instance.getExecutorService("test"),
+                        nodeEngine.getHazelcastInstance().getMap(IMAP_RUNNING_JOB_STATE),
+                        server.getEngineContext(),
+                        null);
+
+        CompletedCheckpoint savepoint =
+                new CompletedCheckpoint(
+                        jobId,
+                        1,
+                        1L,
+                        Instant.now().toEpochMilli(),
+                        CheckpointType.SAVEPOINT_TYPE,
+                        Instant.now().toEpochMilli(),
+                        new HashMap<>(),
+                        new HashMap<>());
+        org.apache.seatunnel.common.utils.ReflectionUtils.setField(
+                checkpointManager.getCheckpointCoordinator(1),
+                "latestCompletedCheckpoint",
+                savepoint);
+
+        Assertions.assertFalse(checkpointManager.isSavePointEnd());
+        Assertions.assertTrue(checkpointManager.hasAnySavePointEnd());
+
+        checkpointManager.clearCheckpointIfNeed(JobStatus.CANCELED);
+        Assertions.assertFalse(
+                checkpointStorage.getAllCheckpoints(jobId + "").isEmpty(),
+                "Checkpoint directory should be retained when any pipeline has completed a savepoint");
+    }
 }
