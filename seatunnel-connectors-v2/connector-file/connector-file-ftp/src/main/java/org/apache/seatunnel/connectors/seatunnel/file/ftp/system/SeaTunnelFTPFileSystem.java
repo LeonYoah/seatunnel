@@ -52,6 +52,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.ConnectException;
 import java.net.URI;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * A {@link FileSystem} backed by an FTP client provided by <a
@@ -547,7 +549,7 @@ public class SeaTunnelFTPFileSystem extends FileSystem implements StreamingFileS
      * another method. Otherwise every API invocation incurs the overhead of opening/closing a TCP
      * connection.
      */
-    private boolean delete(FTPClient client, Path file, boolean recursive) throws IOException {
+    boolean delete(FTPClient client, Path file, boolean recursive) throws IOException {
         Path workDir = new Path(client.printWorkingDirectory());
         Path absolute = makeAbsolute(workDir, file);
         String pathName = absolute.toUri().getPath();
@@ -565,8 +567,18 @@ public class SeaTunnelFTPFileSystem extends FileSystem implements StreamingFileS
             throw new IOException("Directory: " + file + " is not empty.");
         }
         if (dirEntries != null) {
-            for (int i = 0; i < dirEntries.length; i++) {
-                delete(client, new Path(absolute, dirEntries[i].getPath()), recursive);
+            for (FileStatus dirEntry : dirEntries) {
+                Path childPath = new Path(absolute, dirEntry.getPath());
+                String childPathName = childPath.toUri().getPath();
+                if (childPathName.equals(pathName) || !isParentOf(absolute, childPath)) {
+                    LOG.warn(
+                            "Skip deleting unexpected FTP entry outside target directory: entry="
+                                    + mask(childPath)
+                                    + ", parent="
+                                    + mask(absolute));
+                    continue;
+                }
+                delete(client, childPath, recursive);
             }
         }
         return client.removeDirectory(pathName);
@@ -713,7 +725,7 @@ public class SeaTunnelFTPFileSystem extends FileSystem implements StreamingFileS
      * another method. Otherwise every API invocation incurs the overhead of opening/closing a TCP
      * connection.
      */
-    private FileStatus[] listStatus(FTPClient client, Path file) throws IOException {
+    FileStatus[] listStatus(FTPClient client, Path file) throws IOException {
         Path workDir = new Path(client.printWorkingDirectory());
         Path absolute = makeAbsolute(workDir, file);
         FileStatus fileStat = getFileStatus(client, absolute);
@@ -721,11 +733,21 @@ public class SeaTunnelFTPFileSystem extends FileSystem implements StreamingFileS
             return new FileStatus[] {fileStat};
         }
         FTPFile[] ftpFiles = client.listFiles(absolute.toUri().getPath());
-        FileStatus[] fileStats = new FileStatus[ftpFiles.length];
-        for (int i = 0; i < ftpFiles.length; i++) {
-            fileStats[i] = getFileStatus(ftpFiles[i], absolute);
+        if (ftpFiles == null || ftpFiles.length == 0) {
+            return new FileStatus[0];
         }
-        return fileStats;
+        List<FileStatus> fileStats = new ArrayList<>(ftpFiles.length);
+        for (FTPFile ftpFile : ftpFiles) {
+            if (ftpFile == null) {
+                continue;
+            }
+            String name = ftpFile.getName();
+            if (".".equals(name) || "..".equals(name)) {
+                continue;
+            }
+            fileStats.add(getFileStatus(ftpFile, absolute));
+        }
+        return fileStats.toArray(new FileStatus[0]);
     }
 
     @Override
@@ -763,7 +785,7 @@ public class SeaTunnelFTPFileSystem extends FileSystem implements StreamingFileS
         FTPFile[] ftpFiles = client.listFiles(pathName);
         if (ftpFiles != null) {
             for (FTPFile ftpFile : ftpFiles) {
-                if (ftpFile.getName().equals(file.getName())) { // file found in dir
+                if (ftpFile != null && ftpFile.getName().equals(absolute.getName())) {
                     fileStat = getFileStatus(ftpFile, parentPath);
                     break;
                 }
